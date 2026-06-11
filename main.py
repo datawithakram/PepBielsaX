@@ -939,13 +939,33 @@ async def run_health_server(port: int = 7860) -> None:
 # ═════════════════════════════════════════════════════════════════════════════
 
 def main() -> None:
-    # Load and validate configuration.
+    import threading
+
+    # ── Step 1: Start health server immediately (before config check) ──────────
+    # Runs in a daemon thread with its own event loop so /health always responds
+    # on port 7860, even if env vars are missing or Telegram is unreachable.
+    health_port = int(os.getenv("PORT", "7860"))
+
+    def _health_thread() -> None:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        try:
+            loop.run_until_complete(run_health_server(health_port))
+        finally:
+            loop.close()
+
+    t = threading.Thread(target=_health_thread, daemon=True, name="health-server")
+    t.start()
+    print(f"[BOOT] Health server starting on :{health_port} …")
+
+    # ── Step 2: Load and validate bot configuration ────────────────────────────
     try:
         cfg = get_config()
     except ValueError as exc:
-        # configure_logging not called yet — use print for startup errors.
         print(f"[FATAL] {exc}")
-        raise SystemExit(1)
+        print("[FATAL] Bot is stopped due to config errors — health server stays up.")
+        t.join()   # block forever so the container stays alive for UptimeRobot
+        return
 
     # Set up logging now that we have the desired level.
     global log
@@ -963,27 +983,9 @@ def main() -> None:
 
     monitor = TelegramMonitor(cfg)
 
-    # Determine health-server port (HF Spaces default: 7860).
-    health_port = int(os.getenv("PORT", "7860"))
-
-    async def _run_all() -> None:
-        """Run the bot and the health-check server concurrently."""
-        bot_task = asyncio.create_task(monitor.run_forever())
-        health_task = asyncio.create_task(run_health_server(health_port))
-        try:
-            await asyncio.gather(bot_task, health_task)
-        except KeyboardInterrupt:
-            pass
-        finally:
-            bot_task.cancel()
-            health_task.cancel()
-            with asyncio.suppress(asyncio.CancelledError):
-                await bot_task
-            with asyncio.suppress(asyncio.CancelledError):
-                await health_task
-
+    # ── Step 3: Run bot in the main event loop ─────────────────────────────────
     try:
-        asyncio.run(_run_all())
+        asyncio.run(monitor.run_forever())
     except KeyboardInterrupt:
         pass
     finally:
